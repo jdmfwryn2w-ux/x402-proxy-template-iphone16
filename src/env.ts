@@ -18,6 +18,13 @@ export interface Env extends CloudflareBindings {
 	ORIGIN_URL?: string;
 	/** Optional: Service Binding to origin Worker */
 	ORIGIN_SERVICE?: Fetcher;
+	/**
+	 * Optional override for the proxy operator's OpenPGP public key (armored).
+	 * When set, the identity fingerprint is derived from this key instead of
+	 * the bundled `identity/public-key.asc`. Useful for rotating identity
+	 * keys without redeploying source changes.
+	 */
+	IDENTITY_PUBLIC_KEY?: string;
 }
 
 /** Full app context type for Hono */

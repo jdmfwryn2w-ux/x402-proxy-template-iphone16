@@ -16,6 +16,17 @@
 		"directory": "public",
 	},
 	// =========================================================================
+	// RULES - Import non-JS assets as modules
+	// =========================================================================
+	// Imports the bundled operator OpenPGP public key as a text string so the
+	// Worker can derive the proxy identity fingerprint at runtime without
+	// duplicating the key in source. See `identity/public-key.asc` and
+	// `src/identity.ts`.
+	//
+	"rules": [
+		{ "type": "Text", "globs": ["**/*.asc"], "fallthrough": true },
+	],
+	// =========================================================================
 	// ROUTES - Where x402-proxy intercepts requests
 	// =========================================================================
 	// Uncomment and configure routes to deploy x402-proxy on your domain.
@@ -138,6 +149,19 @@
 		// See: https://x402.gitbook.io/x402/core-concepts/facilitator
 		//
 		"FACILITATOR_URL": "https://x402.org/facilitator",
+		// =====================================================================
+		// IDENTITY_PUBLIC_KEY - Operator OpenPGP public key (OPTIONAL)
+		// =====================================================================
+		// The proxy exposes an "identity fingerprint" derived from the operator's
+		// OpenPGP public key at `GET /__x402/identity` (and included in
+		// `/__x402/health` and `/__x402/config`). This lets clients verify who
+		// operates the proxy before paying for access.
+		//
+		// By default the bundled `identity/public-key.asc` is used. Set this to
+		// an armored public key block to override it (e.g. to rotate identity
+		// keys) without changing source. Example:
+		//
+		// "IDENTITY_PUBLIC_KEY": "-----BEGIN PGP PUBLIC KEY BLOCK-----\n...\n-----END PGP PUBLIC KEY BLOCK-----\n",
 	},
 	"upload_source_maps": true,
 }

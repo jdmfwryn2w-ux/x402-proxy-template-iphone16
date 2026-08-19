@@ -3,6 +3,7 @@ import { setCookie } from "hono/cookie";
 import { createProtectedRoute, type ProtectedRouteConfig } from "./auth";
 import { generateJWT } from "./jwt";
 import { hasBotManagementException } from "./bot-management";
+import { getIdentity, type ProxyIdentity } from "./identity";
 import type { AppContext, Env } from "./env";
 
 const app = new Hono<AppContext>();
@@ -23,7 +24,11 @@ const BUILTIN_PROTECTED_PATHS: ProtectedRouteConfig[] = [
  * Built-in public paths that don't require payment
  * These are used for testing and don't need to be configured
  */
-const BUILT_IN_PUBLIC_PATHS = ["/__x402/health", "/__x402/config"];
+const BUILT_IN_PUBLIC_PATHS = [
+	"/__x402/health",
+	"/__x402/config",
+	"/__x402/identity",
+];
 
 /**
  * Proxy a request to the origin server.
@@ -120,6 +125,22 @@ function findProtectedRouteConfig(
 	return (
 		allRoutes.find((config) => pathMatchesPattern(path, config.pattern)) ?? null
 	);
+}
+
+/**
+ * Load the proxy operator's identity (OpenPGP public key + fingerprint).
+ *
+ * Returns null if the identity cannot be parsed (e.g. an invalid
+ * `IDENTITY_PUBLIC_KEY` override), so built-in endpoints can degrade
+ * gracefully instead of erroring.
+ */
+async function safeIdentity(env: Env): Promise<ProxyIdentity | null> {
+	try {
+		return await getIdentity(env.IDENTITY_PUBLIC_KEY);
+	} catch (err) {
+		console.error("[x402-proxy] Failed to load proxy identity:", err);
+		return null;
+	}
 }
 
 /**
@@ -251,12 +272,15 @@ app.use("*", async (c, next) => {
  * Built-in test endpoint - always public, never requires payment
  * Used for health checks and testing proxy functionality
  */
-app.get("/__x402/health", (c) => {
+app.get("/__x402/health", async (c) => {
+	const identity = await safeIdentity(c.env);
 	return c.json({
 		status: "ok",
 		proxy: "x402-proxy",
 		message: "This endpoint is always public",
 		timestamp: Date.now(),
+		identityFingerprint: identity?.fingerprint ?? null,
+		identityKeyId: identity?.keyId ?? null,
 	});
 });
 
@@ -264,11 +288,12 @@ app.get("/__x402/health", (c) => {
  * Config status endpoint - shows current configuration (no secrets exposed)
  * Useful for debugging and verifying deployment
  */
-app.get("/__x402/config", (c) => {
+app.get("/__x402/config", async (c) => {
 	const patterns = (c.env.PROTECTED_PATTERNS || []) as ProtectedRouteConfig[];
 	const botFilteringEnabled = patterns.some(
 		(p) => p.bot_score_threshold !== undefined
 	);
+	const identity = await safeIdentity(c.env);
 
 	return c.json({
 		network: c.env.NETWORK,
@@ -286,6 +311,58 @@ app.get("/__x402/config", (c) => {
 					: null,
 		})),
 		botManagementFiltering: botFilteringEnabled,
+		identity: identity
+			? {
+					fingerprint: identity.fingerprint,
+					fingerprintPretty: identity.fingerprintPretty,
+					keyId: identity.keyId,
+					algorithm: identity.algorithmName,
+					userIds: identity.userIds,
+					publicKeyUrl: "/__x402/identity",
+				}
+			: null,
+	});
+});
+
+/**
+ * Identity endpoint - exposes the proxy operator's OpenPGP identity.
+ *
+ * Returns the full identity (fingerprint, key ID, algorithm, creation time,
+ * user IDs, and armored public key) as JSON by default. Request the armored
+ * public key directly with `?format=pgp` or `Accept: application/pgp-keys`
+ * (compatible with `gpg --fetch-keys`).
+ *
+ * This endpoint is always public: a public key is not secret, and exposing
+ * the fingerprint lets clients verify the proxy operator's identity before
+ * paying for access.
+ */
+app.get("/__x402/identity", async (c) => {
+	const identity = await safeIdentity(c.env);
+	if (!identity) {
+		return c.json(
+			{ error: "Proxy identity not configured or invalid." },
+			503
+		);
+	}
+
+	const accept = c.req.header("Accept") ?? "";
+	const wantsAscii =
+		c.req.query("format") === "pgp" ||
+		c.req.query("format") === "ascii" ||
+		accept.includes("application/pgp-keys");
+
+	if (wantsAscii) {
+		return new Response(identity.publicKeyArmored + "\n", {
+			status: 200,
+			headers: {
+				"Content-Type": "application/pgp-keys; charset=utf-8",
+				"Cache-Control": "public, max-age=3600",
+			},
+		});
+	}
+
+	return c.json(identity, 200, {
+		"Cache-Control": "public, max-age=3600",
 	});
 });
 
