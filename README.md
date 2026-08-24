@@ -8,6 +8,8 @@ A Cloudflare Worker that acts as a transparent proxy with payment-gated access u
 
 - [/\_\_x402/health](https://x402proxy-template.news.eti.cfdata.org/__x402/health) - Public health check (200 OK)
 - [/\_\_x402/protected](https://x402proxy-template.news.eti.cfdata.org/__x402/protected) - Protected endpoint (402 Payment Required)
+- [/\_\_x402/identity](https://x402proxy-template.news.eti.cfdata.org/__x402/identity) - Operator OpenPGP identity (public key + fingerprint)
+- [/\_\_x402/commits](https://x402proxy-template.news.eti.cfdata.org/__x402/commits) - Verified operator commit log (push/pull/commit)
 
 <!-- dash-content-start -->
 
@@ -552,6 +554,28 @@ The configuration uses two settings:
 - `except_detection_ids` - array of bot detection IDs to whitelist. A sample list is available in [`src/bots.ts`](./src/bots.ts).
 
 Without Bot Management, all traffic to protected routes requires payment.
+
+## Operator Commit Log (push / pull / commit)
+
+The proxy publishes its operator identity (an OpenPGP public key + fingerprint
+at `GET /__x402/identity`) and uses it to maintain a **verified, append-only
+commit log**. The operator signs commits offline with their private key (kept in
+a Vultisig vault, never on the Worker); the Worker verifies each signature with
+the public key and stores only verified commits.
+
+- `GET /__x402/commits` — **pull** the verified log (newest first).
+- `GET /__x402/commits/:id` — **pull** a single commit.
+- `POST /__x402/commits` — **push** a signed commit; verified against the
+  operator key and stored (invalid signatures are rejected with `401`).
+
+Each served commit carries its signature and the verifying fingerprint, so
+clients can independently re-verify against the published public key. Commit ids
+are `SHA-256` of the canonical commit bytes, so re-pushing a commit is
+idempotent.
+
+See [`COMMITS.md`](./COMMITS.md) for the canonical commit format, signing
+instructions, the verification algorithm, and the KV-backed persistence
+upgrade path.
 
 ## Deployment
 

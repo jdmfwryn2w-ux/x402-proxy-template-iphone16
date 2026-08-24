@@ -63,3 +63,7 @@ from that key instead of `public-key.asc`.
 | `GET /__x402/identity?format=pgp` | Armored public key (`application/pgp-keys`)    |
 | `GET /__x402/health`  | Includes `identityFingerprint` and `identityKeyId`         |
 | `GET /__x402/config`  | Includes an `identity` summary                             |
+
+The operator identity also backs the **verified commit log** (`push`/`pull`/
+`commit`): the Worker verifies OpenPGP-signed commits against this public key.
+See [`../COMMITS.md`](../COMMITS.md) for details.

@@ -63,7 +63,6 @@ const PUBLIC_KEY_ALGORITHMS: Record<number, string> = {
 
 /** OpenPGP packet tags (RFC 4880 §4.3) — only the ones we parse. */
 const PACKET_TAG_PUBLIC_KEY = 6;
-const PACKET_TAG_PUBLIC_SUBKEY = 14;
 const PACKET_TAG_USER_ID = 13;
 
 interface Packet {
@@ -148,7 +147,7 @@ function readNewFormatLength(
 	}
 	// first === 255: five-octet length
 	const bodyLen =
-		((data[i + 2] ?? 0) << 24 >>> 0) +
+		(((data[i + 2] ?? 0) << 24) >>> 0) +
 		((data[i + 3] ?? 0) << 16) +
 		((data[i + 4] ?? 0) << 8) +
 		(data[i + 5] ?? 0);
@@ -180,7 +179,7 @@ function readOldFormatLength(
 		return {
 			headerLen: 5,
 			bodyLen:
-				((data[i + 1] ?? 0) << 24 >>> 0) +
+				(((data[i + 1] ?? 0) << 24) >>> 0) +
 				((data[i + 2] ?? 0) << 16) +
 				((data[i + 3] ?? 0) << 8) +
 				(data[i + 4] ?? 0),
@@ -192,10 +191,12 @@ function readOldFormatLength(
 
 /**
  * Walk the top-level OpenPGP packet stream and return each packet's tag and
- * body. Only public key/subkey and user ID packets are retained; signature
- * packets (tag 2) are skipped over.
+ * body. All top-level packets are retained (public key, subkey, user ID,
+ * signature, …) so callers can pick the packets they need. Used both to parse
+ * a public key (tag 6) for the identity fingerprint and to parse a detached
+ * signature (tag 2) for commit verification.
  */
-function parsePackets(data: Uint8Array): Packet[] {
+export function parsePackets(data: Uint8Array): Packet[] {
 	const packets: Packet[] = [];
 	let i = 0;
 	while (i < data.length) {
@@ -204,9 +205,7 @@ function parsePackets(data: Uint8Array): Packet[] {
 			throw new Error(`Invalid packet header at offset ${i}`);
 		}
 		const isNewFormat = (headerByte & 0x40) !== 0;
-		const tag = isNewFormat
-			? headerByte & 0x3f
-			: (headerByte & 0x3c) >> 2;
+		const tag = isNewFormat ? headerByte & 0x3f : (headerByte & 0x3c) >> 2;
 
 		const { headerLen, bodyLen } = isNewFormat
 			? readNewFormatLength(data, i)
@@ -216,13 +215,7 @@ function parsePackets(data: Uint8Array): Packet[] {
 		const bodyEnd = bodyLen === null ? data.length : bodyStart + bodyLen;
 		const body = data.subarray(bodyStart, bodyEnd);
 
-		if (
-			tag === PACKET_TAG_PUBLIC_KEY ||
-			tag === PACKET_TAG_PUBLIC_SUBKEY ||
-			tag === PACKET_TAG_USER_ID
-		) {
-			packets.push({ tag, body });
-		}
+		packets.push({ tag, body });
 
 		i = bodyEnd;
 	}
@@ -249,7 +242,7 @@ function parsePublicKeyPacket(body: Uint8Array): ParsedKey {
 	}
 	// Big-endian uint32 at offset 1
 	const created =
-		((body[1] ?? 0) << 24 >>> 0) +
+		(((body[1] ?? 0) << 24) >>> 0) +
 		((body[2] ?? 0) << 16) +
 		((body[3] ?? 0) << 8) +
 		(body[4] ?? 0);
@@ -281,15 +274,11 @@ async function computeV4Fingerprint(body: Uint8Array): Promise<string> {
  * @param armored - The armored public key block
  * @returns The parsed identity (fingerprint, key ID, algorithm, user IDs, ...)
  */
-export async function parseIdentity(
-	armored: string
-): Promise<ProxyIdentity> {
+export async function parseIdentity(armored: string): Promise<ProxyIdentity> {
 	const data = decodeArmor(armored);
 	const packets = parsePackets(data);
 
-	const publicKeyPacket = packets.find(
-		(p) => p.tag === PACKET_TAG_PUBLIC_KEY
-	);
+	const publicKeyPacket = packets.find((p) => p.tag === PACKET_TAG_PUBLIC_KEY);
 	if (!publicKeyPacket) {
 		throw new Error("No Public Key packet (tag 6) found in armored block");
 	}

@@ -4,6 +4,15 @@ import { createProtectedRoute, type ProtectedRouteConfig } from "./auth";
 import { generateJWT } from "./jwt";
 import { hasBotManagementException } from "./bot-management";
 import { getIdentity, type ProxyIdentity } from "./identity";
+import {
+	verifySignedCommit,
+	pushCommit,
+	listCommits,
+	getCommit,
+	commitCount,
+	type SignedCommitInput,
+	CommitVerificationError,
+} from "./commits";
 import type { AppContext, Env } from "./env";
 
 const app = new Hono<AppContext>();
@@ -28,6 +37,7 @@ const BUILT_IN_PUBLIC_PATHS = [
 	"/__x402/health",
 	"/__x402/config",
 	"/__x402/identity",
+	"/__x402/commits",
 ];
 
 /**
@@ -154,7 +164,10 @@ app.use("*", async (c, next) => {
 
 	// Special handling for built-in endpoints
 	// These are handled by route handlers below, not proxied
-	if (BUILT_IN_PUBLIC_PATHS.includes(path)) {
+	if (
+		BUILT_IN_PUBLIC_PATHS.includes(path) ||
+		path.startsWith("/__x402/commits/")
+	) {
 		return next(); // Let the route handler below handle it
 	}
 
@@ -281,6 +294,8 @@ app.get("/__x402/health", async (c) => {
 		timestamp: Date.now(),
 		identityFingerprint: identity?.fingerprint ?? null,
 		identityKeyId: identity?.keyId ?? null,
+		commitsUrl: "/__x402/commits",
+		commitCount: commitCount(),
 	});
 });
 
@@ -321,6 +336,17 @@ app.get("/__x402/config", async (c) => {
 					publicKeyUrl: "/__x402/identity",
 				}
 			: null,
+		commits: {
+			count: commitCount(),
+			url: "/__x402/commits",
+			latestId: listCommits(1)[0]?.id ?? null,
+			verifiedBy: identity
+				? {
+						fingerprint: identity.fingerprint,
+						keyId: identity.keyId,
+					}
+				: null,
+		},
 	});
 });
 
@@ -339,10 +365,7 @@ app.get("/__x402/config", async (c) => {
 app.get("/__x402/identity", async (c) => {
 	const identity = await safeIdentity(c.env);
 	if (!identity) {
-		return c.json(
-			{ error: "Proxy identity not configured or invalid." },
-			503
-		);
+		return c.json({ error: "Proxy identity not configured or invalid." }, 503);
 	}
 
 	const accept = c.req.header("Accept") ?? "";
@@ -376,6 +399,113 @@ app.get("/__x402/protected", (c) => {
 		message: "Premium content accessed!",
 		timestamp: Date.now(),
 		note: "This endpoint always requires payment or valid authentication cookie",
+	});
+});
+
+/**
+ * Commit log — pull: list verified operator commits (newest first).
+ *
+ * Always public. The log is verified, not secret: each entry carries the
+ * operator's signature and the fingerprint of the key that verified it, so a
+ * client can re-verify independently using the public key at
+ * `/__x402/identity`.
+ */
+app.get("/__x402/commits", (c) => {
+	const limitRaw = c.req.query("limit");
+	let limit: number | undefined;
+	if (limitRaw) {
+		const n = Number.parseInt(limitRaw, 10);
+		if (Number.isFinite(n) && n > 0) limit = n;
+	}
+	return c.json({ commits: listCommits(limit) }, 200, {
+		"Cache-Control": "no-store",
+	});
+});
+
+/**
+ * Commit log — pull: a single verified commit by id.
+ */
+app.get("/__x402/commits/:id", (c) => {
+	const commit = getCommit(c.req.param("id"));
+	if (!commit) {
+		return c.json({ error: "Commit not found." }, 404);
+	}
+	return c.json(commit, 200, { "Cache-Control": "no-store" });
+});
+
+/**
+ * Commit log — push: submit a signed operator commit for verification.
+ *
+ * The body is a {@link SignedCommitInput}: a commit payload plus an armored
+ * OpenPGP detached signature over its canonical bytes (see
+ * `src/commits.ts`). The Worker verifies the signature against the bundled
+ * operator public key and, only if valid, appends the commit to the log.
+ * Invalid signatures are rejected with 401.
+ *
+ * Always public (no payment): authorization *is* the signature. Only the
+ * holder of the operator private key (in the Vultisig vault) can produce a
+ * commit the Worker will accept.
+ */
+app.post("/__x402/commits", async (c) => {
+	const identity = await safeIdentity(c.env);
+	if (!identity) {
+		return c.json({ error: "Proxy identity not configured or invalid." }, 503);
+	}
+
+	let input: unknown;
+	try {
+		input = await c.req.json();
+	} catch {
+		return c.json({ error: "Request body must be JSON." }, 400);
+	}
+
+	const parsed = input as Partial<SignedCommitInput>;
+	if (
+		typeof parsed?.message !== "string" ||
+		typeof parsed?.author !== "string" ||
+		typeof parsed?.timestamp !== "number" ||
+		typeof parsed?.signature !== "string"
+	) {
+		return c.json(
+			{
+				error:
+					"Body must include string `message`, `author`, `signature` and numeric `timestamp`.",
+			},
+			400
+		);
+	}
+	if (
+		parsed.parent !== undefined &&
+		parsed.parent !== null &&
+		typeof parsed.parent !== "string"
+	) {
+		return c.json({ error: "`parent` must be a string or null." }, 400);
+	}
+
+	let commit;
+	try {
+		commit = await verifySignedCommit(
+			{
+				message: parsed.message,
+				author: parsed.author,
+				parent: parsed.parent,
+				timestamp: parsed.timestamp,
+				signature: parsed.signature,
+			},
+			identity
+		);
+	} catch (err) {
+		const status = err instanceof CommitVerificationError ? 401 : 400;
+		return c.json(
+			{ error: err instanceof Error ? err.message : "Verification failed." },
+			status
+		);
+	}
+
+	const stored = pushCommit(commit);
+	const wasNew = stored.verifiedAt === commit.verifiedAt;
+	return c.json(stored, wasNew ? 201 : 200, {
+		"Cache-Control": "no-store",
 	});
 });
 

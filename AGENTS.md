@@ -464,6 +464,8 @@ If a bot isn't in the registry, the user can find its detection ID in the dashbo
 
 - `/__x402/health` - Health check
 - `/__x402/config` - Current config (no secrets exposed, shows Bot Management Filtering status)
+- `/__x402/identity` - Operator OpenPGP identity (public key + fingerprint)
+- `/__x402/commits` - Verified operator commit log (GET to pull, POST to push a signed commit; see `COMMITS.md`)
 - `/__x402/protected` - Test payment flow ($0.01)
 
 ### Origin Auto-Detection
