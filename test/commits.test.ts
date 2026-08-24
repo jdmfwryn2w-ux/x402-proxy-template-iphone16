@@ -30,6 +30,17 @@ const fixtures = JSON.parse(
 	signature: string;
 };
 
+// A second fixture set: the same operator signed WITH A SUBKEY (primary =
+// certify-only, subkey = sign). Proves verifyDetachedSignature accepts
+// subkey-signed commits, which is the real-world case for keys like the
+// bundled operator key that carry a signing subkey.
+const subkeyFixtures = JSON.parse(
+	readFileSync(
+		new URL("./fixtures/commits-subkey-fixtures.json", import.meta.url),
+		"utf8"
+	)
+) as typeof fixtures;
+
 function sha256Hex(bytes: Uint8Array): Promise<string> {
 	return webcrypto.subtle.digest("SHA-256", bytes).then((d) =>
 		Array.from(new Uint8Array(d))
@@ -104,6 +115,18 @@ describe("verifyDetachedSignature", () => {
 		const data = canonicalCommitBytes(fixtures.commit);
 		const ok = await verifyDetachedSignature(data, fixtures.signature, bundled);
 		expect(ok).toBe(false);
+	});
+
+	it("accepts a commit signed by a signing SUBKEY (not the primary)", async () => {
+		// gpg picked the subkey to make this signature, so the primary key alone
+		// cannot verify it — collectRsaKeyMaterial must include the subkey.
+		const data = canonicalCommitBytes(subkeyFixtures.commit);
+		const ok = await verifyDetachedSignature(
+			data,
+			subkeyFixtures.signature,
+			subkeyFixtures.publicKeyArmored
+		);
+		expect(ok).toBe(true);
 	});
 });
 
@@ -190,13 +213,16 @@ describe("in-memory commit store", () => {
 			id
 		);
 		const before = commitCount();
-		const stored = pushCommit(verified);
+		const first = pushCommit(verified);
+		expect(first.isNew).toBe(true);
 		expect(commitCount()).toBe(before + 1);
-		// idempotent: pushing the same commit again does not grow the log
-		pushCommit(verified);
+		// idempotent: pushing the same commit again does not grow the log and
+		// reports isNew: false.
+		const again = pushCommit(verified);
+		expect(again.isNew).toBe(false);
 		expect(commitCount()).toBe(before + 1);
-		expect(listCommits()[0].id).toBe(stored.id);
-		expect(getCommit(stored.id)).toEqual(stored);
+		expect(listCommits()[0].id).toBe(first.commit.id);
+		expect(getCommit(first.commit.id)).toEqual(first.commit);
 		expect(getCommit("does-not-exist")).toBeNull();
 	});
 

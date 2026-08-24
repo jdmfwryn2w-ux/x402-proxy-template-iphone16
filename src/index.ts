@@ -502,9 +502,8 @@ app.post("/__x402/commits", async (c) => {
 		);
 	}
 
-	const stored = pushCommit(commit);
-	const wasNew = stored.verifiedAt === commit.verifiedAt;
-	return c.json(stored, wasNew ? 201 : 200, {
+	const { commit: stored, isNew } = pushCommit(commit);
+	return c.json(stored, isNew ? 201 : 200, {
 		"Cache-Control": "no-store",
 	});
 });

@@ -20,10 +20,30 @@
  *
  * Signature verification is hand-rolled (no dependencies) using Web Crypto,
  * matching the style of `src/identity.ts`. It implements the v4 OpenPGP
- * fingerprint/signature construction per RFC 4880.
+ * signature verification construction per RFC 4880, reusing the shared
+ * packet-parsing primitives in [`./openpgp`](./openpgp).
+ *
+ * A commit may be signed by the operator's primary key **or** by a signing
+ * subkey (the bundled operator key has one). Verification collects RSA
+ * material from every Public Key (tag 6) and Public Subkey (tag 14) packet in
+ * the operator's published key block and accepts the signature if any of
+ * those keys verifies it.
  */
 
-import { decodeArmor, parsePackets, type ProxyIdentity } from "./identity";
+import {
+	decodeArmor,
+	parsePackets,
+	readMPI,
+	bytesToHex,
+	bytesToBase64Url,
+	stripLeadingZeros,
+	collectRsaKeyMaterial,
+	HASH_WEB,
+	PACKET_TAG_SIGNATURE,
+	PK_ALGO_RSA_ENCRYPT_OR_SIGN,
+	PK_ALGO_RSA_SIGN_ONLY,
+} from "./openpgp";
+import type { ProxyIdentity } from "./identity";
 
 /** The unsigned content of a commit. Serialized deterministically for signing. */
 export interface CommitPayload {
@@ -61,23 +81,6 @@ export interface StoredCommit {
 	verifiedAt: number;
 }
 
-/** OpenPGP packet tags (RFC 4880 §4.3) — the ones we parse here. */
-const PACKET_TAG_PUBLIC_KEY = 6;
-const PACKET_TAG_SIGNATURE = 2;
-
-/** Public-key algorithm IDs (RFC 4880 §9.1) we can verify with RSA. */
-const PK_ALGO_RSA_ENCRYPT_OR_SIGN = 1;
-const PK_ALGO_RSA_SIGN_ONLY = 3;
-
-/** Hash algorithm ID → Web Crypto hash name (RFC 4880 §9.4). */
-const HASH_WEB: Record<number, string> = {
-	2: "SHA-1",
-	8: "SHA-256",
-	9: "SHA-384",
-	10: "SHA-512",
-	11: "SHA-224",
-};
-
 interface ParsedSignature {
 	sigType: number;
 	pkAlgo: number;
@@ -88,13 +91,6 @@ interface ParsedSignature {
 	hashCheck: Uint8Array;
 	/** Raw RSA signature value (MPI body, without the 2-byte length prefix). */
 	signature: Uint8Array;
-}
-
-interface ParsedRsaPublicKey {
-	version: number;
-	algorithm: number;
-	n: Uint8Array;
-	e: Uint8Array;
 }
 
 /**
@@ -111,71 +107,6 @@ export function canonicalCommitBytes(payload: CommitPayload): Uint8Array {
 	return new TextEncoder().encode(
 		`${parent}\n${payload.author}\n${payload.timestamp}\n${payload.message}`
 	);
-}
-
-/** Read a big-endian unsigned MPI from `data` at `offset`. */
-function readMPI(
-	data: Uint8Array,
-	offset: number
-): { value: Uint8Array; next: number } {
-	const bitLength = (data[offset] << 8) | data[offset + 1];
-	const byteLength = Math.ceil(bitLength / 8);
-	return {
-		value: data.subarray(offset + 2, offset + 2 + byteLength),
-		next: offset + 2 + byteLength,
-	};
-}
-
-/** Strip leading zero octets so a big-endian integer is minimally encoded (JWK). */
-function stripLeadingZeros(bytes: Uint8Array): Uint8Array {
-	let i = 0;
-	while (i < bytes.length - 1 && bytes[i] === 0) i++;
-	return bytes.subarray(i);
-}
-
-/** Base64url-encode a byte array (for JWK RSA parameters). */
-function bytesToBase64Url(bytes: Uint8Array): string {
-	const binary = Array.from(bytes, (b) => String.fromCharCode(b)).join("");
-	return btoa(binary)
-		.replace(/\+/g, "-")
-		.replace(/\//g, "_")
-		.replace(/=+$/, "");
-}
-
-/** Convert a byte array to a lowercase hex string. */
-function bytesToHex(bytes: Uint8Array): string {
-	return Array.from(bytes)
-		.map((b) => b.toString(16).padStart(2, "0"))
-		.join("");
-}
-
-/**
- * Parse a v4 Public Key (tag 6) packet body and extract the RSA modulus `n`
- * and exponent `e`. Only v4 RSA keys (algorithm 1 or 3) are supported — which
- * covers the bundled operator key (RSA Sign-Only).
- */
-function parseRsaPublicKey(body: Uint8Array): ParsedRsaPublicKey {
-	const version = body[0];
-	if (version !== 4) {
-		throw new Error(
-			`Unsupported OpenPGP key version: ${version} (only v4 is supported)`
-		);
-	}
-	// 4 bytes creation time at offset 1, then 1 byte algorithm.
-	const algorithm = body[5];
-	if (
-		algorithm !== PK_ALGO_RSA_ENCRYPT_OR_SIGN &&
-		algorithm !== PK_ALGO_RSA_SIGN_ONLY
-	) {
-		throw new Error(
-			`Unsupported public-key algorithm: ${algorithm} (only RSA is supported for commit verification)`
-		);
-	}
-	let off = 6;
-	const n = readMPI(body, off);
-	off = n.next;
-	const e = readMPI(body, off);
-	return { version, algorithm, n: n.value, e: e.value };
 }
 
 /**
@@ -242,13 +173,18 @@ async function importRsaPublicKey(
 }
 
 /**
- * Verify an OpenPGP v4 detached signature against an armored RSA public key.
+ * Verify an OpenPGP v4 detached signature against an armored RSA public-key
+ * block.
+ *
+ * The operator may sign with the primary key **or** a signing subkey, so this
+ * collects RSA material from every Public Key (tag 6) and Public Subkey
+ * (tag 14) packet and accepts the signature if any candidate verifies it.
  *
  * The hash input (RFC 4880 §5.2.4) is:
  *   signedData || hashedPortion || trailer
- * where `hashedPortion` is the signature packet's version..hashed-subpackets and
- * the trailer is `0x04 0xFF` followed by a 4-byte big-endian length of that
- * hashed portion. For text signatures (type 0x01) line endings are
+ * where `hashedPortion` is the signature packet's version..hashed-subpackets
+ * and the trailer is `0x04 0xFF` followed by a 4-byte big-endian length of
+ * that hashed portion. For text signatures (type 0x01) line endings are
  * canonicalized to CR+LF; binary signatures (0x00) use the bytes as-is.
  *
  * @returns `true` if the signature is cryptographically valid.
@@ -258,15 +194,18 @@ export async function verifyDetachedSignature(
 	signatureArmored: string,
 	publicKeyArmored: string
 ): Promise<boolean> {
-	const pubPackets = parsePackets(decodeArmor(publicKeyArmored));
-	const pubKeyPacket = pubPackets.find((p) => p.tag === PACKET_TAG_PUBLIC_KEY);
-	if (!pubKeyPacket) {
-		throw new Error("No Public Key packet (tag 6) in operator key");
+	const candidates = collectRsaKeyMaterial(
+		parsePackets(decodeArmor(publicKeyArmored))
+	);
+	if (candidates.length === 0) {
+		throw new Error(
+			"No RSA Public Key (tag 6) or Subkey (tag 14) found in operator key"
+		);
 	}
-	const rsa = parseRsaPublicKey(pubKeyPacket.body);
 
-	const sigPackets = parsePackets(decodeArmor(signatureArmored));
-	const sigPacket = sigPackets.find((p) => p.tag === PACKET_TAG_SIGNATURE);
+	const sigPacket = parsePackets(decodeArmor(signatureArmored)).find(
+		(p) => p.tag === PACKET_TAG_SIGNATURE
+	);
 	if (!sigPacket) {
 		throw new Error("No Signature packet (tag 2) in armored signature");
 	}
@@ -322,13 +261,21 @@ export async function verifyDetachedSignature(
 		return false;
 	}
 
-	const key = await importRsaPublicKey(rsa.n, rsa.e, hashName);
-	return crypto.subtle.verify(
-		{ name: "RSASSA-PKCS1-v1_5", hash: { name: hashName } },
-		key,
-		sig.signature,
-		hashInput
-	);
+	// Try every candidate key (primary + subkeys) until one verifies.
+	for (const candidate of candidates) {
+		const key = await importRsaPublicKey(candidate.n, candidate.e, hashName);
+		if (
+			await crypto.subtle.verify(
+				{ name: "RSASSA-PKCS1-v1_5", hash: { name: hashName } },
+				key,
+				sig.signature,
+				hashInput
+			)
+		) {
+			return true;
+		}
+	}
+	return false;
 }
 
 /**
@@ -401,6 +348,13 @@ export async function verifySignedCommit(
 
 // --- In-memory commit store ------------------------------------------------
 
+/** Result of {@link pushCommit}: the stored record and whether it was newly added. */
+export interface PushResult {
+	commit: StoredCommit;
+	/** `true` if this id was not previously in the log (201), `false` if it was already present (200). */
+	isNew: boolean;
+}
+
 /**
  * Bounded, append-only in-memory log of verified commits.
  *
@@ -417,11 +371,15 @@ const MAX_COMMITS = 256;
 const commitLog: StoredCommit[] = [];
 const commitIndex = new Map<string, StoredCommit>();
 
-/** Append a verified commit to the log (idempotent on `id`). */
-export function pushCommit(commit: StoredCommit): StoredCommit {
+/**
+ * Append a verified commit to the log. Idempotent on `id`: re-pushing an
+ * already-stored commit returns the existing record with `isNew: false`
+ * instead of duplicating it.
+ */
+export function pushCommit(commit: StoredCommit): PushResult {
 	const existing = commitIndex.get(commit.id);
 	if (existing) {
-		return existing;
+		return { commit: existing, isNew: false };
 	}
 	commitLog.push(commit);
 	commitIndex.set(commit.id, commit);
@@ -429,7 +387,7 @@ export function pushCommit(commit: StoredCommit): StoredCommit {
 		const evicted = commitLog.shift();
 		if (evicted) commitIndex.delete(evicted.id);
 	}
-	return commit;
+	return { commit, isNew: true };
 }
 
 /** List commits, newest first. */

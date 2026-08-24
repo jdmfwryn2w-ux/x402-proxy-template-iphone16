@@ -143,10 +143,15 @@ Each entry is a `StoredCommit`:
 
 Signature verification is hand-rolled (no dependencies) using Web Crypto,
 matching the style of `src/identity.ts`. It implements the v4 OpenPGP
-construction per [RFC 4880](https://www.rfc-editor.org/rfc/rfc4880):
+construction per [RFC 4880](https://www.rfc-editor.org/rfc/rfc4880), sharing
+the low-level packet-parsing primitives in [`src/openpgp.ts`](./src/openpgp.ts)
+with the identity-fingerprint code:
 
-1. Parse the operator **public key** packet (tag 6) and extract the RSA modulus
-   `n` and exponent `e` → import as an `RSASSA-PKCS1-v1_5` Web Crypto key.
+1. Collect RSA key material from **every** Public Key (tag 6) **and** Public
+   Subkey (tag 14) packet in the operator's published key block. A commit may
+   be signed by the primary key **or** by a signing subkey (the bundled
+   operator key carries one), so each candidate's modulus `n` and exponent `e`
+   are imported as `RSASSA-PKCS1-v1_5` Web Crypto keys.
 2. Parse the **signature** packet (tag 2): version, type, public-key algorithm,
    hash algorithm, hashed subpackets, the left-16 hash check, and the signature
    MPI.
@@ -154,11 +159,16 @@ construction per [RFC 4880](https://www.rfc-editor.org/rfc/rfc4880):
    where `hashedPortion` is the signature packet's version..hashed-subpackets
    and the trailer is `0x04 0xFF` + a 4-byte big-endian length of that portion
    (RFC 4880 §5.2.4).
-4. Sanity-check the left-16 bits of the digest, then
-   `crypto.subtle.verify("RSASSA-PKCS1-v1_5", ...)`.
+4. Sanity-check the left-16 bits of the digest, then try
+   `crypto.subtle.verify("RSASSA-PKCS1-v1_5", ...)` against each candidate key
+   until one verifies (binary 0x00 signatures use the bytes as-is; text 0x01
+   signatures are canonicalized to CR+LF first).
 
 Only RSA (algorithm 1 or 3) keys with SHA-1/SHA-256/SHA-384/SHA-512/SHA-224 are
-verified — which covers the bundled operator key (RSA Sign-Only).
+verified — which covers the bundled operator key (RSA Sign-Only) and its
+signing subkey. The operator identity reported on each commit is the
+**primary** key's fingerprint/key ID (the published operator identity); the
+subkey is simply a signing delegate.
 
 ## Storage & persistence
 

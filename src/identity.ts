@@ -14,9 +14,21 @@
  * The public key is bundled in `identity/public-key.asc` and imported as a
  * text module (see `wrangler.jsonc` `rules`). It can be overridden at deploy
  * time via the `IDENTITY_PUBLIC_KEY` environment variable.
+ *
+ * Low-level OpenPGP parsing (armor decoding, packet walking, MPI reading,
+ * v4 fingerprint computation) lives in [`./openpgp`](./openpgp) and is shared
+ * with [`./commits`](./commits), which verifies operator-signed commits
+ * against the same key material.
  */
 
 import publicKeyArmored from "../identity/public-key.asc";
+import {
+	decodeArmor,
+	parsePackets,
+	computeV4Fingerprint,
+	PACKET_TAG_PUBLIC_KEY,
+	PACKET_TAG_USER_ID,
+} from "./openpgp";
 
 /**
  * The proxy operator's identity material.
@@ -61,15 +73,6 @@ const PUBLIC_KEY_ALGORITHMS: Record<number, string> = {
 	25: "X25519",
 };
 
-/** OpenPGP packet tags (RFC 4880 §4.3) — only the ones we parse. */
-const PACKET_TAG_PUBLIC_KEY = 6;
-const PACKET_TAG_USER_ID = 13;
-
-interface Packet {
-	tag: number;
-	body: Uint8Array;
-}
-
 interface ParsedKey {
 	version: number;
 	created: number;
@@ -79,153 +82,12 @@ interface ParsedKey {
 }
 
 /**
- * Decode an ASCII-armored OpenPGP block into its raw packet bytes.
+ * Parse a Public Key (tag 6) packet body for identity metadata.
  *
- * Strips the armor headers (e.g. `Comment:`), the `-----BEGIN/END-----`
- * markers, and the trailing CRC line (`=xxxx`), then base64-decodes the
- * remaining data.
- *
- * @param armored - An ASCII-armored OpenPGP block
- * @returns Raw binary packet stream
- */
-export function decodeArmor(armored: string): Uint8Array {
-	const lines = armored.split(/\r?\n/);
-	const beginIdx = lines.findIndex((l) => l.startsWith("-----BEGIN PGP"));
-	const endIdx = lines.findIndex((l) => l.startsWith("-----END PGP"));
-	if (beginIdx === -1 || endIdx === -1) {
-		throw new Error("Invalid OpenPGP armor: missing BEGIN/END markers");
-	}
-
-	const base64 = lines
-		.slice(beginIdx + 1, endIdx)
-		.filter(
-			(l) =>
-				l.trim() !== "" && // skip blank lines
-				!l.includes(":") && // skip armor headers (Charset/Comment/Version)
-				!l.startsWith("=") // skip the CRC line (e.g. "=+zmV")
-		)
-		.join("");
-
-	// atob decodes base64 to a binary string; convert to Uint8Array
-	const binary = atob(base64);
-	const bytes = new Uint8Array(binary.length);
-	for (let i = 0; i < binary.length; i++) {
-		bytes[i] = binary.charCodeAt(i);
-	}
-	return bytes;
-}
-
-/**
- * Read a new-format packet length (RFC 4880 §4.2.2).
- *
- * @returns `{ headerLen, bodyLen }` where `headerLen` includes the tag byte
- *          and all length octets.
- */
-function readNewFormatLength(
-	data: Uint8Array,
-	i: number
-): { headerLen: number; bodyLen: number } {
-	const first = data[i + 1];
-	if (first === undefined) {
-		throw new Error("Truncated new-format packet length");
-	}
-	if (first < 192) {
-		// One-octet length
-		return { headerLen: 2, bodyLen: first };
-	}
-	if (first < 224) {
-		// Two-octet length
-		const second = data[i + 2] ?? 0;
-		return {
-			headerLen: 3,
-			bodyLen: ((first - 192) << 8) + second + 192,
-		};
-	}
-	if (first < 255) {
-		// Partial body length — not used for keys we care about
-		throw new Error("Partial body lengths are not supported");
-	}
-	// first === 255: five-octet length
-	const bodyLen =
-		(((data[i + 2] ?? 0) << 24) >>> 0) +
-		((data[i + 3] ?? 0) << 16) +
-		((data[i + 4] ?? 0) << 8) +
-		(data[i + 5] ?? 0);
-	return { headerLen: 6, bodyLen };
-}
-
-/**
- * Read an old-format packet length (RFC 4880 §4.2.1).
- *
- * @returns `{ headerLen, bodyLen }` where `headerLen` includes the tag byte
- *          and all length octets. `bodyLen` is null for indeterminate length.
- */
-function readOldFormatLength(
-	data: Uint8Array,
-	i: number
-): { headerLen: number; bodyLen: number | null } {
-	const headerByte = data[i];
-	const lenType = (headerByte ?? 0) & 0x03;
-	if (lenType === 0) {
-		return { headerLen: 2, bodyLen: data[i + 1] ?? 0 };
-	}
-	if (lenType === 1) {
-		return {
-			headerLen: 3,
-			bodyLen: ((data[i + 1] ?? 0) << 8) + (data[i + 2] ?? 0),
-		};
-	}
-	if (lenType === 2) {
-		return {
-			headerLen: 5,
-			bodyLen:
-				(((data[i + 1] ?? 0) << 24) >>> 0) +
-				((data[i + 2] ?? 0) << 16) +
-				((data[i + 3] ?? 0) << 8) +
-				(data[i + 4] ?? 0),
-		};
-	}
-	// lenType === 3: indeterminate length (runs to end of stream)
-	return { headerLen: 1, bodyLen: null };
-}
-
-/**
- * Walk the top-level OpenPGP packet stream and return each packet's tag and
- * body. All top-level packets are retained (public key, subkey, user ID,
- * signature, …) so callers can pick the packets they need. Used both to parse
- * a public key (tag 6) for the identity fingerprint and to parse a detached
- * signature (tag 2) for commit verification.
- */
-export function parsePackets(data: Uint8Array): Packet[] {
-	const packets: Packet[] = [];
-	let i = 0;
-	while (i < data.length) {
-		const headerByte = data[i];
-		if (headerByte === undefined || headerByte < 0x80) {
-			throw new Error(`Invalid packet header at offset ${i}`);
-		}
-		const isNewFormat = (headerByte & 0x40) !== 0;
-		const tag = isNewFormat ? headerByte & 0x3f : (headerByte & 0x3c) >> 2;
-
-		const { headerLen, bodyLen } = isNewFormat
-			? readNewFormatLength(data, i)
-			: readOldFormatLength(data, i);
-
-		const bodyStart = i + headerLen;
-		const bodyEnd = bodyLen === null ? data.length : bodyStart + bodyLen;
-		const body = data.subarray(bodyStart, bodyEnd);
-
-		packets.push({ tag, body });
-
-		i = bodyEnd;
-	}
-	return packets;
-}
-
-/**
- * Parse a Public Key (tag 6) or Public Subkey (tag 14) packet body.
- *
- * Only v4 keys are supported (v6 uses a different fingerprint construction).
+ * Unlike {@link parseRsaPublicKeyBody} (in `./openpgp`), this is
+ * algorithm-agnostic: it reads only the version, creation time, and algorithm
+ * ID, retaining the full body so the fingerprint can be computed over it.
+ * This lets the identity endpoint describe any v4 key, not just RSA.
  *
  * Body layout (RFC 4880 §5.5.2):
  *   1 octet  version
@@ -248,24 +110,6 @@ function parsePublicKeyPacket(body: Uint8Array): ParsedKey {
 		(body[4] ?? 0);
 	const algorithm = body[5] ?? 0;
 	return { version, created, algorithm, body };
-}
-
-/**
- * Compute the v4 fingerprint of a public key packet.
- *
- * `fingerprint = SHA-1(0x99 || 2-byte big-endian body length || body)`
- * (RFC 4880 §12.2). The `0x99` prefix is the old-format packet header for a
- * Public Key packet with a two-octet length.
- */
-async function computeV4Fingerprint(body: Uint8Array): Promise<string> {
-	const prefixed = new Uint8Array(3 + body.length);
-	prefixed[0] = 0x99;
-	prefixed[1] = (body.length >> 8) & 0xff;
-	prefixed[2] = body.length & 0xff;
-	prefixed.set(body, 3);
-
-	const digest = await crypto.subtle.digest("SHA-1", prefixed);
-	return bytesToHex(new Uint8Array(digest)).toUpperCase();
 }
 
 /**
@@ -326,12 +170,9 @@ export function formatFingerprint(fingerprint: string): string {
 		.trim();
 }
 
-/** Convert a byte array to a lowercase hex string. */
-function bytesToHex(bytes: Uint8Array): string {
-	return Array.from(bytes)
-		.map((b) => b.toString(16).padStart(2, "0"))
-		.join("");
-}
+// `bytesToHex` is re-exported so callers that imported it from `./identity`
+// before the helpers were consolidated into `./openpgp` keep working.
+export { bytesToHex } from "./openpgp";
 
 // --- Cached accessor for the Worker ----------------------------------------
 
