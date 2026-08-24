@@ -102,7 +102,10 @@ async function proxyToOrigin(request: Request, env: Env): Promise<Response> {
  */
 function pathMatchesPattern(path: string, pattern: string): boolean {
 	if (pattern.endsWith("/*")) {
-		return path.startsWith(pattern.slice(0, -2));
+		// Match the base path itself (e.g. "/premium") and everything under it
+		// (e.g. "/premium/foo"), but NOT sibling paths like "/premiumfoo"
+		const base = pattern.slice(0, -2);
+		return path === base || path.startsWith(`${base}/`);
 	}
 	return path === pattern;
 }
